@@ -69,7 +69,11 @@ lint-python-staged:
 	$(LINT_PYTHON) --staged
 
 test:
-	$(PYTHON) -m unittest discover -s tests
+	@if [ -d tests ]; then \
+		$(PYTHON) -m unittest discover -s tests; \
+	else \
+		echo "no tests/ directory; skipping"; \
+	fi
 
 check: lint test
 

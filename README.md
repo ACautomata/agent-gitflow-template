@@ -17,7 +17,7 @@
 | `auto-mode.toml` | `~/.claude/rules/` 中未被确定性检查覆盖、且无法确定性化的判断性规则的 auto mode soft deny 源文件（由自举合并进 `~/.claude/settings.json`，见 `docs/agents/auto-mode.md`） |
 | `Makefile` | 任务运行器：`make help` 列出全部任务（hooks、lint、test、bootstrap、issue 分支生命周期、AI 审查）；目标只调用 `.github/` 与 `.githooks/lib/` 中的代码 |
 | `.githooks/` | `lib/lint_git.py`（分支/提交/PR 校验）、`lib/lint_python.py`（Python OOP 规则的 AST 确定性检查）与 `pre-commit`、`commit-msg`、`pre-push` 钩子（只调用 `make` 目标） |
-| `.github/` | `bootstrap_repo.py`、`branch_lifecycle.py`、`ai_review.py`、`review_autofix.py` 与 `review/`：仓库自举、短期分支回收、AI 审查范围与发布、review autofix 监听逻辑（无 `scripts/` 目录） |
+| `.github/` | `bootstrap_repo.py`、`branch_lifecycle.py`、`ai_review.py`、`review_autofix.py` 与 `review/`：仓库自举（含派生新仓库的模板专用文件清理）、短期分支回收、AI 审查范围与发布、review autofix 监听逻辑（无 `scripts/` 目录） |
 | `REVIEW.md` | PR-Agent 和 Claude Code 共用的审查策略 |
 | `.github/workflows/` | `git-flow lint`、`issue branch lifecycle` 与 `AI review` |
 | `.github/rulesets/` | GitHub 分支 ruleset 定义（保护 `main`/`develop`、限制分支创建名） |
@@ -37,6 +37,7 @@
    - 若新仓库为**私有**且个人账号是 **GitHub Free**，GitHub 不会启用私有仓库的 rulesets（需 GitHub Pro 或把仓库设为公开）。
 3. 在仓库目录启动 Claude Code 并接受工作区信任提示：
    - 首次 `SessionStart` 会自动通过 `make bootstrap-auto` 运行仓库自举（`.github/bootstrap_repo.py --auto`），完成本地 hooks、`develop` 分支、关闭“合并后自动删分支”（交给 issue 生命周期）、triage 标签、rulesets、`ANTHROPIC_API_KEY` secret、auto mode soft deny 同步，以及 `mattpocock-skills`、`pstack` 插件安装。
+   - 由模板创建的新仓库还会在首次自举时删除模板仓库专用的 `tests/` 与 `.env.example`（模板仓库自身跳过）；无 `tests/` 时 `make test` 输出提示并跳过。
    - 若插件是在本次会话中途安装的，执行 `/reload-plugins` 或重开会话即可加载 `/mattpocock-skills:*` 与 `/pstack:*`。
    - 不启动 Claude Code 时，也可直接运行 `make bootstrap`。
 

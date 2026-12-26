@@ -252,6 +252,7 @@ class AutoModeSettingsSyncTest(unittest.TestCase):
                 mock.patch.object(bootstrap_repo.Bootstrapper, "step_rulesets"),
                 mock.patch.object(bootstrap_repo.Bootstrapper, "step_secrets"),
                 mock.patch.object(bootstrap_repo.Bootstrapper, "step_plugins"),
+                mock.patch.object(bootstrap_repo.Bootstrapper, "step_template_cleanup"),
                 mock.patch.object(bootstrap_repo.Bootstrapper, "save_state"),
             ):
                 output = io.StringIO()

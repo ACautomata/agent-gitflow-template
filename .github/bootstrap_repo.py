@@ -3,7 +3,8 @@
 
 GitHub's "Use this template" copies only git files and branches, not rulesets,
 labels, Actions secrets, local git hooksPath, or Claude plugins. This script
-reconciles them on GitHub and locally from files in the repository.
+reconciles them on GitHub and locally from files in the repository, and in
+repositories created from this template removes the template-only files.
 
 Usage:
     make bootstrap            # bootstrap now
@@ -22,6 +23,7 @@ import argparse
 import hashlib
 import json
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -34,6 +36,7 @@ TRIAGE_DOC = ROOT / "docs" / "agents" / "triage-labels.md"
 ENV_FILE = ROOT / ".env"
 AUTO_MODE_FILE = ROOT / "auto-mode.toml"
 DEFAULTS_MARKER = "$defaults"
+TEMPLATE_ONLY_PATHS = ("tests", ".env.example")
 
 LABEL_SPECS = [
     ("needs-triage", "e4e669", "Maintainer needs to evaluate this issue"),
@@ -257,6 +260,56 @@ class Bootstrapper:
         if not self.write_settings(path, settings):
             return
         self.actions.append(f"added {len(added)} auto mode soft_deny entries to {path}")
+
+    def step_template_cleanup(self) -> None:
+        if self.done.get("template") or self.done.get("template_cleanup"):
+            return
+        result = self.gh("repo", "view", "--json", "isTemplate", "--jq", ".isTemplate")
+        is_template = result.stdout.strip().lower() if result.returncode == 0 else ""
+        if is_template not in ("true", "false"):
+            self.warnings.append(
+                "could not determine whether this is a template repository; "
+                "skipping template-only file cleanup"
+            )
+            return
+        if is_template == "true":
+            self.done["template"] = True
+            return
+        existing = [
+            relative
+            for relative in TEMPLATE_ONLY_PATHS
+            if (ROOT / relative).exists() or (ROOT / relative).is_symlink()
+        ]
+        if not existing:
+            self.done["template_cleanup"] = True
+            return
+        names = [
+            f"{relative}/"
+            if (ROOT / relative).is_dir() and not (ROOT / relative).is_symlink()
+            else relative
+            for relative in existing
+        ]
+        if self.dry_run:
+            self.actions.append(f"would remove template-only files: {', '.join(names)}")
+            return
+        removed: list[str] = []
+        failed = False
+        for relative, name in zip(existing, names):
+            path = ROOT / relative
+            try:
+                if path.is_dir() and not path.is_symlink():
+                    shutil.rmtree(path)
+                else:
+                    path.unlink()
+            except OSError as exc:
+                failed = True
+                self.warnings.append(f"could not remove template-only path {relative}: {exc}")
+                continue
+            removed.append(name)
+        if removed:
+            self.actions.append(f"removed template-only files: {', '.join(removed)}")
+        if not failed:
+            self.done["template_cleanup"] = True
 
     def step_develop(self) -> None:
         if self.done.get("develop"):
@@ -510,6 +563,7 @@ class Bootstrapper:
     def execute(self) -> int:
         self.step_hooks()
         self.step_auto_mode()
+        self.step_template_cleanup()
         self.step_develop()
         self.step_repo_settings()
         self.step_labels()
