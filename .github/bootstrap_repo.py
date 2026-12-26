@@ -24,6 +24,7 @@ import json
 import os
 import subprocess
 import sys
+import tempfile
 import tomllib
 from pathlib import Path
 
@@ -170,7 +171,7 @@ class Bootstrapper:
     def load_auto_mode_rules(self) -> list[str] | None:
         try:
             data = tomllib.loads(AUTO_MODE_FILE.read_text(encoding="utf-8"))
-        except (OSError, tomllib.TOMLDecodeError) as exc:
+        except (OSError, tomllib.TOMLDecodeError, UnicodeDecodeError) as exc:
             self.warnings.append(f"could not read auto mode rules from {AUTO_MODE_FILE}: {exc}")
             return None
         section = data.get("auto_mode")
@@ -187,13 +188,35 @@ class Bootstrapper:
             return {}
         try:
             data = json.loads(path.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError) as exc:
+        except (OSError, json.JSONDecodeError, UnicodeDecodeError) as exc:
             self.warnings.append(f"could not read {path}: {exc}; leaving auto mode settings untouched")
             return None
         if not isinstance(data, dict):
             self.warnings.append(f"{path}: expected a JSON object; leaving auto mode settings untouched")
             return None
         return data
+
+    def write_settings(self, path: Path, settings: dict[str, object]) -> bool:
+        content = json.dumps(settings, indent=2, ensure_ascii=False) + "\n"
+        temp_path: Path | None = None
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            fd, temp_name = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.", suffix=".tmp")
+            temp_path = Path(temp_name)
+            with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                handle.write(content)
+                handle.flush()
+                os.fsync(handle.fileno())
+            os.replace(temp_path, path)
+        except (OSError, UnicodeEncodeError) as exc:
+            if temp_path is not None:
+                try:
+                    temp_path.unlink()
+                except OSError:
+                    pass
+            self.warnings.append(f"could not write {path}: {exc}")
+            return False
+        return True
 
     def step_auto_mode(self) -> None:
         rules = self.load_auto_mode_rules()
@@ -231,11 +254,7 @@ class Bootstrapper:
             return
         auto_mode["soft_deny"] = desired
         settings["autoMode"] = auto_mode
-        try:
-            path.parent.mkdir(parents=True, exist_ok=True)
-            path.write_text(json.dumps(settings, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
-        except OSError as exc:
-            self.warnings.append(f"could not write {path}: {exc}")
+        if not self.write_settings(path, settings):
             return
         self.actions.append(f"added {len(added)} auto mode soft_deny entries to {path}")
 

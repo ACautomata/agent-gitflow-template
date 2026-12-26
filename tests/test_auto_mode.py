@@ -204,6 +204,84 @@ class AutoModeSettingsSyncTest(unittest.TestCase):
                 self.assertTrue(result.warnings)
                 self.assertFalse(env.settings_path().exists())
 
+    def test_undecodable_settings_warns_and_leaves_bytes_unchanged(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            env = AutoModeEnvironment(Path(tmp))
+            env.root.mkdir(parents=True, exist_ok=True)
+            raw = b'{"theme": "caf\xe9"}\n'
+            env.settings_path().write_bytes(raw)
+            result = env.sync()
+            self.assertTrue(any("could not read" in warning for warning in result.warnings))
+            self.assertEqual([], result.actions)
+            self.assertEqual(raw, env.settings_path().read_bytes())
+
+    def test_undecodable_rules_config_warns_without_touching_settings(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            env = AutoModeEnvironment(Path(tmp))
+            config = Path(tmp) / "auto-mode.toml"
+            config.write_bytes(b'[auto_mode]\nsoft_deny = ["\xff"]\n')
+            result = env.sync(rules_file=config)
+            self.assertTrue(any("could not read auto mode rules" in warning for warning in result.warnings))
+            self.assertFalse(env.settings_path().exists())
+
+    def test_unencodable_settings_surrogate_warns_and_leaves_bytes_unchanged(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            env = AutoModeEnvironment(Path(tmp))
+            env.root.mkdir(parents=True, exist_ok=True)
+            raw = b'{"theme": "dark", "note": "\\ud800"}\n'
+            env.settings_path().write_bytes(raw)
+            result = env.sync()
+            self.assertTrue(any("could not write" in warning for warning in result.warnings))
+            self.assertEqual([], result.actions)
+            self.assertEqual(raw, env.settings_path().read_bytes())
+            self.assertEqual([env.settings_path()], list(env.root.iterdir()))
+
+    def test_execute_with_undecodable_settings_warns_without_raising(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            env = AutoModeEnvironment(Path(tmp))
+            env.root.mkdir(parents=True, exist_ok=True)
+            raw = b'{"theme": "caf\xe9"}\n'
+            env.settings_path().write_bytes(raw)
+            with (
+                mock.patch.dict(os.environ, {"CLAUDE_CONFIG_DIR": str(env.root)}),
+                mock.patch.object(bootstrap_repo.Bootstrapper, "load_state", return_value={}),
+                mock.patch.object(bootstrap_repo.Bootstrapper, "step_hooks"),
+                mock.patch.object(bootstrap_repo.Bootstrapper, "step_develop"),
+                mock.patch.object(bootstrap_repo.Bootstrapper, "step_repo_settings"),
+                mock.patch.object(bootstrap_repo.Bootstrapper, "step_labels"),
+                mock.patch.object(bootstrap_repo.Bootstrapper, "step_rulesets"),
+                mock.patch.object(bootstrap_repo.Bootstrapper, "step_secrets"),
+                mock.patch.object(bootstrap_repo.Bootstrapper, "step_plugins"),
+                mock.patch.object(bootstrap_repo.Bootstrapper, "save_state"),
+            ):
+                output = io.StringIO()
+                with redirect_stdout(output):
+                    exit_code = bootstrap_repo.Bootstrapper(auto=True).execute()
+            self.assertEqual(0, exit_code)
+            self.assertIn("could not read", output.getvalue())
+            self.assertEqual(raw, env.settings_path().read_bytes())
+
+    def test_successful_write_replaces_settings_without_leaving_temp_files(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            env = AutoModeEnvironment(Path(tmp))
+            result = env.sync()
+            self.assertEqual([], result.warnings)
+            self.assertEqual([env.settings_path()], list(env.root.iterdir()))
+
+    def test_failed_atomic_replace_warns_and_leaves_settings_byte_identical(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            env = AutoModeEnvironment(Path(tmp))
+            env.write_settings({"theme": "dark"})
+            before = env.settings_path().read_bytes()
+            with mock.patch.object(
+                bootstrap_repo.os, "replace", side_effect=OSError("simulated write failure")
+            ):
+                result = env.sync()
+            self.assertTrue(any("could not write" in warning for warning in result.warnings))
+            self.assertEqual([], result.actions)
+            self.assertEqual(before, env.settings_path().read_bytes())
+            self.assertEqual([env.settings_path()], list(env.root.iterdir()))
+
     def test_config_change_appends_new_rules(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             env = AutoModeEnvironment(Path(tmp))
