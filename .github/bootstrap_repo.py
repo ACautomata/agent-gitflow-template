@@ -203,14 +203,18 @@ class Bootstrapper:
         content = json.dumps(settings, indent=2, ensure_ascii=False) + "\n"
         temp_path: Path | None = None
         try:
-            path.parent.mkdir(parents=True, exist_ok=True)
-            fd, temp_name = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.", suffix=".tmp")
+            target = Path(os.path.realpath(path)) if path.is_symlink() else path
+            mode = target.stat().st_mode & 0o777 if target.exists() else None
+            target.parent.mkdir(parents=True, exist_ok=True)
+            fd, temp_name = tempfile.mkstemp(dir=target.parent, prefix=f".{target.name}.", suffix=".tmp")
             temp_path = Path(temp_name)
             with os.fdopen(fd, "w", encoding="utf-8") as handle:
                 handle.write(content)
                 handle.flush()
                 os.fsync(handle.fileno())
-            os.replace(temp_path, path)
+            if mode is not None:
+                os.chmod(temp_path, mode)
+            os.replace(temp_path, target)
         except (OSError, UnicodeEncodeError) as exc:
             if temp_path is not None:
                 try:
@@ -261,6 +265,37 @@ class Bootstrapper:
             return
         self.actions.append(f"added {len(added)} auto mode soft_deny entries to {path}")
 
+    def template_initial_commit(self) -> str | None:
+        result = self.run_cmd(["git", "rev-list", "--max-parents=0", "HEAD"])
+        roots = result.stdout.split() if result.returncode == 0 else []
+        return roots[0] if len(roots) == 1 else None
+
+    def is_python_bytecode_cache(self, relative: str) -> bool:
+        path = Path(relative)
+        return "__pycache__" in path.parts or path.suffix in (".pyc", ".pyo")
+
+    def template_path_is_owned(self, relative: str, commit: str) -> bool:
+        listed = self.run_cmd(["git", "ls-tree", "--name-only", commit, "--", relative])
+        if listed.returncode != 0 or not listed.stdout.strip():
+            return False
+        unchanged = self.run_cmd(["git", "diff", "--quiet", commit, "--", relative])
+        untracked = self.run_cmd(
+            ["git", "ls-files", "--others", "--exclude-standard", "--", relative]
+        )
+        ignored = self.run_cmd(
+            ["git", "ls-files", "--others", "--ignored", "--exclude-standard", "--", relative]
+        )
+        extra_ignored = [
+            line for line in ignored.stdout.splitlines() if not self.is_python_bytecode_cache(line)
+        ]
+        return (
+            unchanged.returncode == 0
+            and untracked.returncode == 0
+            and not untracked.stdout.strip()
+            and ignored.returncode == 0
+            and not extra_ignored
+        )
+
     def step_template_cleanup(self) -> None:
         if self.done.get("template") or self.done.get("template_cleanup"):
             return
@@ -283,18 +318,36 @@ class Bootstrapper:
         if not existing:
             self.done["template_cleanup"] = True
             return
+        commit = self.template_initial_commit()
+        if commit is None:
+            self.warnings.append(
+                "could not verify template-only files against the initial commit; "
+                "skipping template-only file cleanup"
+            )
+            return
+        removable = [
+            relative for relative in existing if self.template_path_is_owned(relative, commit)
+        ]
+        for relative in existing:
+            if relative not in removable:
+                self.warnings.append(
+                    f"kept {relative}: it is absent from or changed since the repository's initial commit"
+                )
+        if not removable:
+            self.done["template_cleanup"] = True
+            return
         names = [
             f"{relative}/"
             if (ROOT / relative).is_dir() and not (ROOT / relative).is_symlink()
             else relative
-            for relative in existing
+            for relative in removable
         ]
         if self.dry_run:
             self.actions.append(f"would remove template-only files: {', '.join(names)}")
             return
         removed: list[str] = []
         failed = False
-        for relative, name in zip(existing, names):
+        for relative, name in zip(removable, names):
             path = ROOT / relative
             try:
                 if path.is_dir() and not path.is_symlink():

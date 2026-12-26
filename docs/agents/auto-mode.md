@@ -10,6 +10,7 @@
   - `make bootstrap` / `make bootstrap-auto`（SessionStart 自动运行）：在自举流程中一并同步。
 - 合并幂等且只增不删：没有 `autoMode.soft_deny` 时写入 `"$defaults"` 加全部规则；已有列表时按原顺序只追加缺失条目，不重复、不擅自补 `"$defaults"`。从 `auto-mode.toml` 删除条目不会移除用户 settings 的已有条目，需要手动清理。
 - 数组里的字面量 `"$defaults"` 表示拼接内置 soft deny 规则；缺少它时整个数组会替换内置规则。若用户原有列表故意不含 `"$defaults"`，同步时尊重其替换语义。
+- 写入是原子的：先写同目录临时文件再替换；`settings.json` 是符号链接时更新链接目标并保留链接与原文件权限。
 - 同步后可用 `claude auto-mode config` 确认生效配置。
 
 ## 约束性质

@@ -5,6 +5,7 @@ from __future__ import annotations
 import importlib.util
 import io
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -44,8 +45,23 @@ class TemplateCleanupEnvironment:
         (self.root / "tests").mkdir(parents=True)
         (self.root / "tests" / "test_sample.py").write_text("", encoding="utf-8")
         (self.root / ".env.example").write_text("KEY=\n", encoding="utf-8")
+        (self.root / ".gitignore").write_text("__pycache__/\n*.py[codz]\n", encoding="utf-8")
         for name in KEPT_FILES:
             (self.root / name).write_text("# Project\n", encoding="utf-8")
+        self.git("init", "--quiet")
+        self.git("add", "--all")
+        self.git("commit", "--quiet", "-m", "initial template commit")
+
+    def git(self, *args: str) -> subprocess.CompletedProcess[str]:
+        completed = run(
+            ["git", "-c", "user.name=Test", "-c", "user.email=test@example.com", *args],
+            cwd=self.root,
+            text=True,
+            capture_output=True,
+            env={**os.environ, "GIT_CONFIG_NOSYSTEM": "1"},
+        )
+        assert completed.returncode == 0, completed.stderr
+        return completed
 
     def remaining(self) -> list[str]:
         return [relative for relative in TEMPLATE_ONLY if (self.root / relative).exists()]
@@ -166,6 +182,76 @@ class TemplateCleanupTest(unittest.TestCase):
         bootstrapper, _ = self.run_cleanup(is_template="false")
         self.assertEqual([], bootstrapper.actions)
         self.assertTrue(bootstrapper.done.get("template_cleanup"))
+
+    def test_untracked_user_file_in_tests_keeps_tests_with_warning(self) -> None:
+        (self.environment.root / "tests" / "test_user.py").write_text("", encoding="utf-8")
+        bootstrapper, _ = self.run_cleanup(is_template="false")
+        self.assertEqual(["tests"], self.environment.remaining())
+        self.assertTrue((self.environment.root / "tests" / "test_sample.py").is_file())
+        self.assertTrue((self.environment.root / "tests" / "test_user.py").is_file())
+        self.assertTrue(any("kept tests" in warning for warning in bootstrapper.warnings))
+        self.assertEqual(
+            ["removed template-only files: .env.example"], bootstrapper.actions
+        )
+        self.assertTrue(bootstrapper.done.get("template_cleanup"))
+
+    def test_tracked_user_file_in_tests_keeps_tests_with_warning(self) -> None:
+        (self.environment.root / "tests" / "test_user.py").write_text("", encoding="utf-8")
+        self.environment.git("add", "--all")
+        self.environment.git("commit", "--quiet", "-m", "add user test")
+        bootstrapper, _ = self.run_cleanup(is_template="false")
+        self.assertEqual(["tests"], self.environment.remaining())
+        self.assertTrue((self.environment.root / "tests" / "test_user.py").is_file())
+        self.assertTrue(any("kept tests" in warning for warning in bootstrapper.warnings))
+
+    def test_ignored_user_file_in_tests_keeps_tests_with_warning(self) -> None:
+        exclude = self.environment.root / ".git" / "info" / "exclude"
+        exclude.write_text("*.local\n", encoding="utf-8")
+        (self.environment.root / "tests" / "keep.local").write_text("data\n", encoding="utf-8")
+        bootstrapper, _ = self.run_cleanup(is_template="false")
+        self.assertEqual(["tests"], self.environment.remaining())
+        self.assertTrue((self.environment.root / "tests" / "keep.local").is_file())
+        self.assertTrue(any("kept tests" in warning for warning in bootstrapper.warnings))
+        self.assertEqual(["removed template-only files: .env.example"], bootstrapper.actions)
+
+    def test_python_bytecode_cache_does_not_block_removal(self) -> None:
+        cache = self.environment.root / "tests" / "__pycache__"
+        cache.mkdir()
+        (cache / "test_sample.cpython-312.pyc").write_bytes(b"")
+        bootstrapper, _ = self.run_cleanup(is_template="false")
+        self.assertEqual([], self.environment.remaining())
+        self.assertEqual(
+            ["removed template-only files: tests/, .env.example"], bootstrapper.actions
+        )
+        self.assertEqual([], bootstrapper.warnings)
+
+    def test_modified_env_example_is_kept_with_warning(self) -> None:
+        env_example = self.environment.root / ".env.example"
+        env_example.write_text("CUSTOM=\n", encoding="utf-8")
+        bootstrapper, _ = self.run_cleanup(is_template="false")
+        self.assertEqual([".env.example"], self.environment.remaining())
+        self.assertEqual("CUSTOM=\n", env_example.read_text(encoding="utf-8"))
+        self.assertTrue(any("kept .env.example" in warning for warning in bootstrapper.warnings))
+        self.assertEqual(["removed template-only files: tests/"], bootstrapper.actions)
+
+    def test_committed_change_to_env_example_is_kept_with_warning(self) -> None:
+        env_example = self.environment.root / ".env.example"
+        env_example.write_text("CUSTOM=\n", encoding="utf-8")
+        self.environment.git("add", "--all")
+        self.environment.git("commit", "--quiet", "-m", "customize env example")
+        bootstrapper, _ = self.run_cleanup(is_template="false")
+        self.assertEqual([".env.example"], self.environment.remaining())
+        self.assertTrue(any("kept .env.example" in warning for warning in bootstrapper.warnings))
+
+    def test_non_git_checkout_warns_and_keeps_files(self) -> None:
+        shutil.rmtree(self.environment.root / ".git")
+        bootstrapper, _ = self.run_cleanup(is_template="false")
+        self.assertEqual(list(TEMPLATE_ONLY), self.environment.remaining())
+        self.assertTrue(
+            any("could not verify template-only files" in warning for warning in bootstrapper.warnings)
+        )
+        self.assertEqual([], bootstrapper.actions)
+        self.assertNotIn("template_cleanup", bootstrapper.done)
 
     def test_deletion_failure_warns_and_does_not_mark_done(self) -> None:
         with mock.patch.object(

@@ -283,6 +283,28 @@ class AutoModeSettingsSyncTest(unittest.TestCase):
             self.assertEqual(before, env.settings_path().read_bytes())
             self.assertEqual([env.settings_path()], list(env.root.iterdir()))
 
+    def test_symlinked_settings_updates_target_and_preserves_link_and_mode(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            env = AutoModeEnvironment(root / "claude")
+            dotfiles = root / "dotfiles"
+            dotfiles.mkdir()
+            target = dotfiles / "settings.json"
+            target.write_text(jsonlib.dumps({"theme": "dark"}, indent=2), encoding="utf-8")
+            target.chmod(0o640)
+            env.root.mkdir(parents=True)
+            env.settings_path().symlink_to(os.path.relpath(target, env.root))
+            result = env.sync()
+            self.assertEqual([], result.warnings)
+            self.assertTrue(env.settings_path().is_symlink())
+            self.assertEqual(target.resolve(), env.settings_path().resolve())
+            written = jsonlib.loads(target.read_text(encoding="utf-8"))
+            self.assertEqual("dark", written["theme"])
+            self.assertEqual(AutoModeConfig().soft_deny(), written["autoMode"]["soft_deny"])
+            self.assertEqual(0o640, target.stat().st_mode & 0o777)
+            self.assertEqual([target], list(dotfiles.iterdir()))
+            self.assertTrue(result.actions)
+
     def test_config_change_appends_new_rules(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             env = AutoModeEnvironment(Path(tmp))
