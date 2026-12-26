@@ -10,6 +10,7 @@ Usage:
     make bootstrap-auto       # non-interactive (SessionStart)
     make bootstrap-dry-run    # preview actions
     make hooks                # enable local git hooks only (--hooks-only)
+    make auto-mode            # sync auto mode soft-deny rules only (--auto-mode-only)
 
 Secrets are write-only on GitHub: the value for ANTHROPIC_API_KEY is read from
 the process environment or a gitignored `.env` file at the repo root.
@@ -23,12 +24,15 @@ import json
 import os
 import subprocess
 import sys
+import tomllib
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 RULESET_DIR = ROOT / ".github" / "rulesets"
 TRIAGE_DOC = ROOT / "docs" / "agents" / "triage-labels.md"
 ENV_FILE = ROOT / ".env"
+AUTO_MODE_FILE = ROOT / "auto-mode.toml"
+DEFAULTS_MARKER = "$defaults"
 
 LABEL_SPECS = [
     ("needs-triage", "e4e669", "Maintainer needs to evaluate this issue"),
@@ -157,6 +161,83 @@ class Bootstrapper:
             self.actions.append("enabled git hooks (core.hooksPath = .githooks)")
         else:
             self.warnings.append(f"could not set core.hooksPath: {result.stderr.strip()}")
+
+    def settings_path(self) -> Path:
+        config_dir = os.environ.get("CLAUDE_CONFIG_DIR")
+        base = Path(config_dir).expanduser() if config_dir else Path.home() / ".claude"
+        return base / "settings.json"
+
+    def load_auto_mode_rules(self) -> list[str] | None:
+        try:
+            data = tomllib.loads(AUTO_MODE_FILE.read_text(encoding="utf-8"))
+        except (OSError, tomllib.TOMLDecodeError) as exc:
+            self.warnings.append(f"could not read auto mode rules from {AUTO_MODE_FILE}: {exc}")
+            return None
+        section = data.get("auto_mode")
+        rules = section.get("soft_deny") if isinstance(section, dict) else None
+        if not isinstance(rules, list) or not all(isinstance(rule, str) and rule.strip() for rule in rules):
+            self.warnings.append(
+                f"{AUTO_MODE_FILE}: [auto_mode].soft_deny must be a list of non-empty strings"
+            )
+            return None
+        return [rule for rule in dict.fromkeys(rules) if rule != DEFAULTS_MARKER]
+
+    def read_settings(self, path: Path) -> dict[str, object] | None:
+        if not path.is_file():
+            return {}
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError) as exc:
+            self.warnings.append(f"could not read {path}: {exc}; leaving auto mode settings untouched")
+            return None
+        if not isinstance(data, dict):
+            self.warnings.append(f"{path}: expected a JSON object; leaving auto mode settings untouched")
+            return None
+        return data
+
+    def step_auto_mode(self) -> None:
+        rules = self.load_auto_mode_rules()
+        if rules is None:
+            return
+        path = self.settings_path()
+        settings = self.read_settings(path)
+        if settings is None:
+            return
+        auto_mode = settings.get("autoMode")
+        if auto_mode is not None and not isinstance(auto_mode, dict):
+            self.warnings.append(f"{path}: autoMode must be an object; leaving auto mode settings untouched")
+            return
+        auto_mode = dict(auto_mode) if isinstance(auto_mode, dict) else {}
+        current = auto_mode.get("soft_deny")
+        if current is not None and not (
+            isinstance(current, list) and all(isinstance(item, str) for item in current)
+        ):
+            self.warnings.append(
+                f"{path}: autoMode.soft_deny must be a list of strings; leaving it untouched"
+            )
+            return
+        if current is None:
+            desired = [DEFAULTS_MARKER, *rules]
+        else:
+            desired = list(current)
+            for rule in rules:
+                if rule not in desired:
+                    desired.append(rule)
+        if desired == current:
+            return
+        added = [rule for rule in desired if rule not in (current or [])]
+        if self.dry_run:
+            self.actions.append(f"would add {len(added)} auto mode soft_deny entries to {path}")
+            return
+        auto_mode["soft_deny"] = desired
+        settings["autoMode"] = auto_mode
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(json.dumps(settings, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+        except OSError as exc:
+            self.warnings.append(f"could not write {path}: {exc}")
+            return
+        self.actions.append(f"added {len(added)} auto mode soft_deny entries to {path}")
 
     def step_develop(self) -> None:
         if self.done.get("develop"):
@@ -392,16 +473,24 @@ class Bootstrapper:
         if ok and not self.dry_run:
             self.done["plugins"] = True
 
-    def enable_hooks(self) -> int:
-        self.step_hooks()
+    def report(self) -> int:
         for action in self.actions:
             print(action)
         for warning in self.warnings:
             print(f"Template bootstrap needs attention: {warning}", file=sys.stderr)
         return 1 if self.warnings else 0
 
+    def enable_hooks(self) -> int:
+        self.step_hooks()
+        return self.report()
+
+    def enable_auto_mode(self) -> int:
+        self.step_auto_mode()
+        return self.report()
+
     def execute(self) -> int:
         self.step_hooks()
+        self.step_auto_mode()
         self.step_develop()
         self.step_repo_settings()
         self.step_labels()
@@ -432,7 +521,10 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--auto", action="store_true", help="non-interactive mode; always exits 0")
     parser.add_argument("--dry-run", action="store_true", help="print actions without applying")
     parser.add_argument("--hooks-only", action="store_true", help="only enable local git hooks")
+    parser.add_argument("--auto-mode-only", action="store_true", help="only sync auto mode soft-deny rules")
     args = parser.parse_args(argv)
+    if args.auto_mode_only:
+        return Bootstrapper(auto=True, dry_run=args.dry_run).enable_auto_mode()
     if args.hooks_only:
         return Bootstrapper(auto=True, dry_run=args.dry_run).enable_hooks()
     return Bootstrapper(auto=args.auto, dry_run=args.dry_run).execute()

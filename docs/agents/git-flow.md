@@ -59,7 +59,7 @@
 
 ## 初始化新仓库
 
-首次 `SessionStart` 自动运行 `make bootstrap-auto`（`.github/bootstrap_repo.py --auto`，幂等）：启用本地 hooks、创建 `develop`、关闭 `delete_branch_on_merge`、补齐标签/rulesets/`ANTHROPIC_API_KEY` secret/Claude 插件。也可手动 `make bootstrap` 或 `make bootstrap-dry-run`。凭证与套餐要求见 `README.md`。
+首次 `SessionStart` 自动运行 `make bootstrap-auto`（`.github/bootstrap_repo.py --auto`，幂等）：启用本地 hooks、创建 `develop`、关闭 `delete_branch_on_merge`、补齐标签/rulesets/`ANTHROPIC_API_KEY` secret/auto mode soft deny 同步/Claude 插件。也可手动 `make bootstrap` 或 `make bootstrap-dry-run`。凭证与套餐要求见 `README.md`。
 
 ## 修改规则
 
