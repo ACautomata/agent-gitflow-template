@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import hashlib
 import importlib.util
 import io
+import json
 import os
 import shutil
 import subprocess
@@ -48,9 +50,30 @@ class TemplateCleanupEnvironment:
         (self.root / ".gitignore").write_text("__pycache__/\n*.py[codz]\n", encoding="utf-8")
         for name in KEPT_FILES:
             (self.root / name).write_text("# Project\n", encoding="utf-8")
+        self.write_manifest()
         self.git("init", "--quiet")
         self.git("add", "--all")
         self.git("commit", "--quiet", "-m", "initial template commit")
+
+    def write_manifest(self) -> None:
+        manifest: dict[str, str] = {}
+        env_example = self.root / ".env.example"
+        if env_example.is_file():
+            manifest[".env.example"] = hashlib.sha256(env_example.read_bytes()).hexdigest()
+        tests = self.root / "tests"
+        if tests.is_dir():
+            for child in sorted(tests.rglob("*")):
+                if not child.is_file() or child.is_symlink():
+                    continue
+                relative = child.relative_to(self.root).as_posix()
+                if "__pycache__" in child.parts or child.suffix in (".pyc", ".pyo"):
+                    continue
+                manifest[relative] = hashlib.sha256(child.read_bytes()).hexdigest()
+        manifest_path = self.root / ".github" / "template_manifest.json"
+        manifest_path.parent.mkdir(parents=True, exist_ok=True)
+        manifest_path.write_text(
+            json.dumps(dict(sorted(manifest.items())), indent=2) + "\n", encoding="utf-8"
+        )
 
     def git(self, *args: str) -> subprocess.CompletedProcess[str]:
         completed = run(
@@ -240,8 +263,13 @@ class TemplateCleanupTest(unittest.TestCase):
         self.environment.git("add", "--all")
         self.environment.git("commit", "--quiet", "-m", "customize env example")
         bootstrapper, _ = self.run_cleanup(is_template="false")
-        self.assertEqual([".env.example"], self.environment.remaining())
+        self.assertEqual(list(TEMPLATE_ONLY), self.environment.remaining())
+        self.assertEqual([], bootstrapper.actions)
         self.assertTrue(any("kept .env.example" in warning for warning in bootstrapper.warnings))
+        self.assertTrue(
+            any("could not verify template-only files" in warning for warning in bootstrapper.warnings)
+        )
+        self.assertNotIn("template_cleanup", bootstrapper.done)
 
     def test_non_git_checkout_warns_and_keeps_files(self) -> None:
         shutil.rmtree(self.environment.root / ".git")
@@ -252,6 +280,147 @@ class TemplateCleanupTest(unittest.TestCase):
         )
         self.assertEqual([], bootstrapper.actions)
         self.assertNotIn("template_cleanup", bootstrapper.done)
+
+    def test_multi_commit_template_change_after_root_still_removes(self) -> None:
+        (self.environment.root / "tests" / "test_sample.py").write_text(
+            "# template v2\n", encoding="utf-8"
+        )
+        (self.environment.root / ".env.example").write_text("KEY=v2\n", encoding="utf-8")
+        self.environment.write_manifest()
+        self.environment.git("add", "--all")
+        self.environment.git("commit", "--quiet", "-m", "template files updated after root commit")
+        commit_count = int(
+            self.environment.git("rev-list", "--count", "HEAD").stdout.strip()
+        )
+        self.assertGreaterEqual(commit_count, 2)
+        bootstrapper, _ = self.run_cleanup(is_template="false")
+        self.assertEqual([], self.environment.remaining())
+        self.assertEqual(
+            ["removed template-only files: tests/, .env.example"], bootstrapper.actions
+        )
+        self.assertEqual([], bootstrapper.warnings)
+        self.assertTrue(bootstrapper.done.get("template_cleanup"))
+
+    def test_shallow_clone_keeps_paths_with_warning(self) -> None:
+        (self.environment.root / "tests" / "test_sample.py").write_text(
+            "user tests\n", encoding="utf-8"
+        )
+        (self.environment.root / "tests" / "test_user.py").write_text(
+            "user added\n", encoding="utf-8"
+        )
+        self.environment.git("add", "--all")
+        self.environment.git("commit", "--quiet", "-m", "user tests")
+        clone_root = Path(self.enterContext(tempfile.TemporaryDirectory())) / "clone"
+        cloned = run(
+            [
+                "git",
+                "clone",
+                "--quiet",
+                "--depth",
+                "1",
+                f"file://{self.environment.root}",
+                str(clone_root),
+            ],
+            text=True,
+            capture_output=True,
+        )
+        self.assertEqual(0, cloned.returncode, cloned.stderr)
+        shallow = run(
+            ["git", "rev-parse", "--is-shallow-repository"],
+            cwd=clone_root,
+            text=True,
+            capture_output=True,
+        )
+        self.assertEqual("true", shallow.stdout.strip())
+        with mock.patch.object(bootstrap_repo, "ROOT", clone_root):
+            bootstrapper, _ = self.run_cleanup(is_template="false")
+        self.assertTrue((clone_root / "tests" / "test_sample.py").is_file())
+        self.assertTrue((clone_root / "tests" / "test_user.py").is_file())
+        self.assertTrue((clone_root / ".env.example").is_file())
+        self.assertEqual([], bootstrapper.actions)
+        self.assertTrue(any("shallow" in warning for warning in bootstrapper.warnings))
+        self.assertTrue(any("kept tests" in warning for warning in bootstrapper.warnings))
+        self.assertNotIn("template_cleanup", bootstrapper.done)
+
+    def test_squashed_root_with_user_tests_keeps_all_paths_with_warning(self) -> None:
+        squashed_root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        (squashed_root / "tests").mkdir()
+        (squashed_root / "tests" / "test_sample.py").write_text(
+            "user own test\n", encoding="utf-8"
+        )
+        (squashed_root / ".env.example").write_text("KEY=\n", encoding="utf-8")
+        manifest_path = squashed_root / ".github" / "template_manifest.json"
+        manifest_path.parent.mkdir(parents=True)
+        manifest_path.write_text(
+            json.dumps(
+                {
+                    ".env.example": hashlib.sha256(b"KEY=\n").hexdigest(),
+                    "tests/test_sample.py": hashlib.sha256(b"").hexdigest(),
+                },
+                indent=2,
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+        environment = TemplateCleanupEnvironment(squashed_root)
+        environment.git("init", "--quiet")
+        environment.git("add", "--all")
+        environment.git("commit", "--quiet", "-m", "squashed user history")
+        with mock.patch.object(bootstrap_repo, "ROOT", squashed_root):
+            bootstrapper, _ = self.run_cleanup(is_template="false")
+        self.assertTrue((squashed_root / "tests" / "test_sample.py").is_file())
+        self.assertTrue((squashed_root / ".env.example").is_file())
+        self.assertEqual([], bootstrapper.actions)
+        self.assertTrue(
+            any("could not verify template-only files" in warning for warning in bootstrapper.warnings)
+        )
+        self.assertTrue(any("kept tests" in warning for warning in bootstrapper.warnings))
+        self.assertNotIn("template_cleanup", bootstrapper.done)
+
+    def test_missing_manifest_warns_and_keeps_paths(self) -> None:
+        (self.environment.root / ".github" / "template_manifest.json").unlink()
+        bootstrapper, _ = self.run_cleanup(is_template="false")
+        self.assertEqual(list(TEMPLATE_ONLY), self.environment.remaining())
+        self.assertEqual([], bootstrapper.actions)
+        self.assertTrue(
+            any("could not verify template-only files" in warning for warning in bootstrapper.warnings)
+        )
+        self.assertNotIn("template_cleanup", bootstrapper.done)
+
+    def test_malformed_manifest_warns_and_keeps_paths(self) -> None:
+        manifest_path = self.environment.root / ".github" / "template_manifest.json"
+        manifest_path.write_text(
+            json.dumps({"../escape": hashlib.sha256(b"").hexdigest()}) + "\n",
+            encoding="utf-8",
+        )
+        bootstrapper, _ = self.run_cleanup(is_template="false")
+        self.assertEqual(list(TEMPLATE_ONLY), self.environment.remaining())
+        self.assertEqual([], bootstrapper.actions)
+        self.assertTrue(any("malformed" in warning for warning in bootstrapper.warnings))
+        self.assertNotIn("template_cleanup", bootstrapper.done)
+
+    def test_modified_template_test_file_keeps_tests_with_warning(self) -> None:
+        (self.environment.root / "tests" / "test_sample.py").write_text(
+            "changed\n", encoding="utf-8"
+        )
+        bootstrapper, _ = self.run_cleanup(is_template="false")
+        self.assertEqual(["tests"], self.environment.remaining())
+        self.assertTrue(any("kept tests" in warning for warning in bootstrapper.warnings))
+        self.assertEqual(["removed template-only files: .env.example"], bootstrapper.actions)
+
+    def test_write_template_manifest_regenerates_checked_in_manifest(self) -> None:
+        manifest_path = self.environment.root / ".github" / "template_manifest.json"
+        manifest_path.unlink()
+        bootstrapper = bootstrap_repo.Bootstrapper(auto=True)
+        self.assertEqual(0, bootstrapper.write_template_manifest())
+        data = json.loads(manifest_path.read_text(encoding="utf-8"))
+        self.assertEqual(
+            {
+                ".env.example": hashlib.sha256(b"KEY=\n").hexdigest(),
+                "tests/test_sample.py": hashlib.sha256(b"").hexdigest(),
+            },
+            data,
+        )
 
     def test_deletion_failure_warns_and_does_not_mark_done(self) -> None:
         with mock.patch.object(
@@ -266,6 +435,18 @@ class TemplateCleanupTest(unittest.TestCase):
             ["removed template-only files: .env.example"], bootstrapper.actions
         )
         self.assertNotIn("template_cleanup", bootstrapper.done)
+
+
+class TemplateManifestSyncTest(unittest.TestCase):
+    def test_checked_in_manifest_matches_template_files(self) -> None:
+        bootstrapper = bootstrap_repo.Bootstrapper(auto=True, dry_run=True)
+        expected = bootstrapper.collect_template_manifest()
+        path = ROOT / bootstrap_repo.TEMPLATE_MANIFEST_RELATIVE
+        self.assertTrue(path.is_file(), path)
+        actual = json.loads(path.read_text(encoding="utf-8"))
+        self.assertEqual(
+            expected, actual, "run `make template-manifest` to refresh the template manifest"
+        )
 
 
 class TemplateCleanupWiringTest(unittest.TestCase):

@@ -37,6 +37,7 @@ ENV_FILE = ROOT / ".env"
 AUTO_MODE_FILE = ROOT / "auto-mode.toml"
 DEFAULTS_MARKER = "$defaults"
 TEMPLATE_ONLY_PATHS = ("tests", ".env.example")
+TEMPLATE_MANIFEST_RELATIVE = Path(".github") / "template_manifest.json"
 
 LABEL_SPECS = [
     ("needs-triage", "e4e669", "Maintainer needs to evaluate this issue"),
@@ -265,36 +266,157 @@ class Bootstrapper:
             return
         self.actions.append(f"added {len(added)} auto mode soft_deny entries to {path}")
 
-    def template_initial_commit(self) -> str | None:
-        result = self.run_cmd(["git", "rev-list", "--max-parents=0", "HEAD"])
-        roots = result.stdout.split() if result.returncode == 0 else []
-        return roots[0] if len(roots) == 1 else None
+    def run_bytes(self, cmd: list[str]) -> subprocess.CompletedProcess[bytes]:
+        try:
+            return subprocess.run(cmd, cwd=ROOT, capture_output=True, timeout=self.timeout)
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            return subprocess.CompletedProcess(cmd, 127, b"", str(exc).encode("utf-8"))
 
     def is_python_bytecode_cache(self, relative: str) -> bool:
         path = Path(relative)
         return "__pycache__" in path.parts or path.suffix in (".pyc", ".pyo")
 
-    def template_path_is_owned(self, relative: str, commit: str) -> bool:
-        listed = self.run_cmd(["git", "ls-tree", "--name-only", commit, "--", relative])
-        if listed.returncode != 0 or not listed.stdout.strip():
+    def is_template_only_path(self, relative: str) -> bool:
+        if relative.startswith("/") or "\\" in relative:
             return False
-        unchanged = self.run_cmd(["git", "diff", "--quiet", commit, "--", relative])
-        untracked = self.run_cmd(
-            ["git", "ls-files", "--others", "--exclude-standard", "--", relative]
+        parts = relative.split("/")
+        if any(part in ("", ".", "..") for part in parts):
+            return False
+        return any(relative == root or relative.startswith(root + "/") for root in TEMPLATE_ONLY_PATHS)
+
+    def file_digest(self, path: Path) -> str | None:
+        try:
+            return hashlib.sha256(path.read_bytes()).hexdigest()
+        except OSError:
+            return None
+
+    def collect_template_manifest(self) -> dict[str, str]:
+        manifest: dict[str, str] = {}
+        for relative in TEMPLATE_ONLY_PATHS:
+            path = ROOT / relative
+            if path.is_symlink():
+                continue
+            if path.is_file():
+                digest = self.file_digest(path)
+                if digest is not None:
+                    manifest[relative] = digest
+                continue
+            if not path.is_dir():
+                continue
+            for child in sorted(path.rglob("*")):
+                if not child.is_file() or child.is_symlink():
+                    continue
+                rel = child.relative_to(ROOT).as_posix()
+                if self.is_python_bytecode_cache(rel):
+                    continue
+                digest = self.file_digest(child)
+                if digest is not None:
+                    manifest[rel] = digest
+        return dict(sorted(manifest.items()))
+
+    def write_template_manifest(self) -> int:
+        manifest = self.collect_template_manifest()
+        path = ROOT / TEMPLATE_MANIFEST_RELATIVE
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
+        self.actions.append(
+            f"wrote template manifest ({len(manifest)} files) to {TEMPLATE_MANIFEST_RELATIVE.as_posix()}"
         )
-        ignored = self.run_cmd(
-            ["git", "ls-files", "--others", "--ignored", "--exclude-standard", "--", relative]
-        )
-        extra_ignored = [
-            line for line in ignored.stdout.splitlines() if not self.is_python_bytecode_cache(line)
-        ]
-        return (
-            unchanged.returncode == 0
-            and untracked.returncode == 0
-            and not untracked.stdout.strip()
-            and ignored.returncode == 0
-            and not extra_ignored
-        )
+        return self.report()
+
+    def is_valid_template_manifest(self, data: dict[object, object]) -> bool:
+        if not data:
+            return False
+        for relative, digest in data.items():
+            if not isinstance(relative, str) or not isinstance(digest, str):
+                return False
+            if len(digest) != 64 or any(char not in "0123456789abcdef" for char in digest):
+                return False
+            if not self.is_template_only_path(relative):
+                return False
+        return True
+
+    def load_template_manifest(self) -> dict[str, str] | None:
+        path = ROOT / TEMPLATE_MANIFEST_RELATIVE
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError, UnicodeDecodeError) as exc:
+            self.warnings.append(
+                "could not verify template-only files: could not read template manifest "
+                f"{TEMPLATE_MANIFEST_RELATIVE.as_posix()}: {exc}; skipping template-only file cleanup"
+            )
+            return None
+        if not isinstance(data, dict) or not self.is_valid_template_manifest(data):
+            self.warnings.append(
+                "could not verify template-only files: template manifest "
+                f"{TEMPLATE_MANIFEST_RELATIVE.as_posix()} is empty or malformed; "
+                "skipping template-only file cleanup"
+            )
+            return None
+        return data
+
+    def template_reference_is_trusted(self, manifest: dict[str, str]) -> bool:
+        inside = self.run_cmd(["git", "rev-parse", "--is-inside-work-tree"])
+        if inside.returncode != 0 or inside.stdout.strip() != "true":
+            self.warnings.append(
+                "could not verify template-only files: not inside a git work tree; "
+                "skipping template-only file cleanup"
+            )
+            return False
+        shallow = self.run_cmd(["git", "rev-parse", "--is-shallow-repository"])
+        shallow_value = shallow.stdout.strip() if shallow.returncode == 0 else ""
+        if shallow_value not in ("true", "false"):
+            self.warnings.append(
+                "could not verify template-only files: could not determine whether the repository "
+                "is shallow; skipping template-only file cleanup"
+            )
+            return False
+        if shallow_value == "true":
+            self.warnings.append(
+                "could not verify template-only files: repository is shallow; "
+                "skipping template-only file cleanup"
+            )
+            return False
+        for relative, digest in manifest.items():
+            blob = self.run_bytes(["git", "cat-file", "blob", f"HEAD:{relative}"])
+            if blob.returncode != 0 or hashlib.sha256(blob.stdout).hexdigest() != digest:
+                self.warnings.append(
+                    "could not verify template-only files: committed template-only files do not "
+                    "match the checked-in template manifest; skipping template-only file cleanup"
+                )
+                return False
+        return True
+
+    def template_path_is_owned(self, relative: str, manifest: dict[str, str]) -> bool:
+        target = ROOT / relative
+        if target.is_symlink():
+            return False
+        expected = {
+            path: digest
+            for path, digest in manifest.items()
+            if path == relative or path.startswith(relative + "/")
+        }
+        if not expected:
+            return False
+        if target.is_file():
+            return list(expected) == [relative] and self.file_digest(target) == expected[relative]
+        if not target.is_dir():
+            return False
+        actual: set[str] = set()
+        for child in target.rglob("*"):
+            if child.is_symlink():
+                return False
+            if child.is_dir():
+                continue
+            if not child.is_file():
+                return False
+            rel = child.relative_to(ROOT).as_posix()
+            if self.is_python_bytecode_cache(rel):
+                continue
+            if rel not in expected or self.file_digest(child) != expected[rel]:
+                return False
+            actual.add(rel)
+        return actual == set(expected)
 
     def step_template_cleanup(self) -> None:
         if self.done.get("template") or self.done.get("template_cleanup"):
@@ -318,20 +440,23 @@ class Bootstrapper:
         if not existing:
             self.done["template_cleanup"] = True
             return
-        commit = self.template_initial_commit()
-        if commit is None:
-            self.warnings.append(
-                "could not verify template-only files against the initial commit; "
-                "skipping template-only file cleanup"
-            )
+        manifest = self.load_template_manifest()
+        if manifest is None:
+            return
+        if not self.template_reference_is_trusted(manifest):
+            for relative in existing:
+                self.warnings.append(
+                    f"kept {relative}: template ownership could not be verified against "
+                    "the checked-in template manifest"
+                )
             return
         removable = [
-            relative for relative in existing if self.template_path_is_owned(relative, commit)
+            relative for relative in existing if self.template_path_is_owned(relative, manifest)
         ]
         for relative in existing:
             if relative not in removable:
                 self.warnings.append(
-                    f"kept {relative}: it is absent from or changed since the repository's initial commit"
+                    f"kept {relative}: it does not match the template manifest or contains extra files"
                 )
         if not removable:
             self.done["template_cleanup"] = True
@@ -648,11 +773,18 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--dry-run", action="store_true", help="print actions without applying")
     parser.add_argument("--hooks-only", action="store_true", help="only enable local git hooks")
     parser.add_argument("--auto-mode-only", action="store_true", help="only sync auto mode soft-deny rules")
+    parser.add_argument(
+        "--write-template-manifest",
+        action="store_true",
+        help="regenerate the checked-in template manifest from this template repository",
+    )
     args = parser.parse_args(argv)
     if args.auto_mode_only:
         return Bootstrapper(auto=True, dry_run=args.dry_run).enable_auto_mode()
     if args.hooks_only:
         return Bootstrapper(auto=True, dry_run=args.dry_run).enable_hooks()
+    if args.write_template_manifest:
+        return Bootstrapper(auto=True).write_template_manifest()
     return Bootstrapper(auto=args.auto, dry_run=args.dry_run).execute()
 
 

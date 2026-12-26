@@ -59,7 +59,7 @@
 
 ## 初始化新仓库
 
-首次 `SessionStart` 自动运行 `make bootstrap-auto`（`.github/bootstrap_repo.py --auto`，幂等）：启用本地 hooks、创建 `develop`、关闭 `delete_branch_on_merge`、补齐标签/rulesets/`ANTHROPIC_API_KEY` secret/auto mode soft deny 同步/Claude 插件。由模板创建的新仓库还会删除与初始提交一致、未被改动的模板专用 `tests/`、`.env.example`（含用户改动或新增文件时保留并告警；模板仓库自身跳过）；无 `tests/` 时 `make test` 输出提示并跳过。也可手动 `make bootstrap` 或 `make bootstrap-dry-run`。凭证与套餐要求见 `README.md`。
+首次 `SessionStart` 自动运行 `make bootstrap-auto`（`.github/bootstrap_repo.py --auto`，幂等）：启用本地 hooks、创建 `develop`、关闭 `delete_branch_on_merge`、补齐标签/rulesets/`ANTHROPIC_API_KEY` secret/auto mode soft deny 同步/Claude 插件。由模板创建的新仓库还会删除与仓库内模板清单（`.github/template_manifest.json`）完全一致且无额外文件的模板专用 `tests/`、`.env.example`（用户改动或新增文件、浅克隆或提交内容与清单不一致时保留并告警；模板仓库自身跳过）；清单由 `make template-manifest` 更新并由 `make test` 校验同步；无 `tests/` 时 `make test` 输出提示并跳过。也可手动 `make bootstrap` 或 `make bootstrap-dry-run`。凭证与套餐要求见 `README.md`。
 
 ## 修改规则
 

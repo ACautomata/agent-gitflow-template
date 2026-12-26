@@ -11,7 +11,7 @@ AUTOFIX = $(PYTHON) .github/review_autofix.py
 
 .PHONY: help hooks lint lint-git lint-python lint-python-staged test check \
 	hook-pre-commit hook-commit-msg hook-pre-push lint-pull-request \
-	bootstrap bootstrap-dry-run bootstrap-auto auto-mode \
+	bootstrap bootstrap-dry-run bootstrap-auto auto-mode template-manifest \
 	lifecycle-pr lifecycle-issue lifecycle-deleted-ref lifecycle-sweep \
 	review-prepare review-gate review-publish \
 	review-autofix-tool review-autofix-session review-autofix-watch review-autofix-stop \
@@ -35,6 +35,7 @@ help:
 	@echo "bootstrap-dry-run      - preview bootstrap actions"
 	@echo "bootstrap-auto         - non-interactive bootstrap (SessionStart)"
 	@echo "auto-mode              - sync auto mode soft-deny rules into ~/.claude/settings.json"
+	@echo "template-manifest      - regenerate .github/template_manifest.json from template-only files"
 	@echo "lifecycle-pr           - close issues and clean branches for merged PR (env: PR)"
 	@echo "lifecycle-issue        - clean branches bound to closed issue (env: ISSUE)"
 	@echo "lifecycle-deleted-ref  - restore a manually deleted short-lived branch if needed (env: REF)"
@@ -102,6 +103,9 @@ bootstrap-auto:
 
 auto-mode:
 	$(BOOTSTRAP) --auto-mode-only
+
+template-manifest:
+	$(BOOTSTRAP) --write-template-manifest
 
 lifecycle-pr:
 	$(LIFECYCLE) --pr "$$PR"
