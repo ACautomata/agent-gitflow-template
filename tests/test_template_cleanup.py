@@ -411,8 +411,10 @@ class TemplateCleanupTest(unittest.TestCase):
     def test_write_template_manifest_regenerates_checked_in_manifest(self) -> None:
         manifest_path = self.environment.root / ".github" / "template_manifest.json"
         manifest_path.unlink()
-        bootstrapper = bootstrap_repo.Bootstrapper(auto=True)
-        self.assertEqual(0, bootstrapper.write_template_manifest())
+        completed = subprocess.CompletedProcess(["gh"], 0, "true\n", "")
+        with mock.patch.object(bootstrap_repo.Bootstrapper, "gh", return_value=completed):
+            bootstrapper = bootstrap_repo.Bootstrapper(auto=True)
+            self.assertEqual(0, bootstrapper.write_template_manifest())
         data = json.loads(manifest_path.read_text(encoding="utf-8"))
         self.assertEqual(
             {
@@ -421,6 +423,53 @@ class TemplateCleanupTest(unittest.TestCase):
             },
             data,
         )
+
+    def test_write_template_manifest_refuses_outside_template_repository(self) -> None:
+        manifest_path = self.environment.root / ".github" / "template_manifest.json"
+        original = manifest_path.read_bytes()
+        cases = (
+            subprocess.CompletedProcess(["gh"], 0, "false\n", ""),
+            subprocess.CompletedProcess(["gh"], 1, "", "gh: unavailable"),
+        )
+        for completed in cases:
+            with self.subTest(returncode=completed.returncode, stdout=completed.stdout):
+                with mock.patch.object(bootstrap_repo.Bootstrapper, "gh", return_value=completed):
+                    bootstrapper = bootstrap_repo.Bootstrapper(auto=True)
+                    exit_code = bootstrapper.write_template_manifest()
+                self.assertEqual(1, exit_code)
+                self.assertEqual(original, manifest_path.read_bytes())
+                self.assertTrue(
+                    any(
+                        "refusing to regenerate the template manifest" in warning
+                        for warning in bootstrapper.warnings
+                    )
+                )
+
+    def test_manifest_sync_check_is_skipped_outside_template_repository(self) -> None:
+        completed = subprocess.CompletedProcess(["gh"], 0, "false\n", "")
+        with mock.patch.object(bootstrap_repo.Bootstrapper, "gh", return_value=completed):
+            sync_test = TemplateManifestSyncTest()
+            self.assertIsNotNone(sync_test.skip_reason())
+
+    def test_crlf_working_tree_copy_still_removes_template_files(self) -> None:
+        (self.environment.root / "tests" / "test_sample.py").write_text(
+            "line one\nline two\n", encoding="utf-8"
+        )
+        (self.environment.root / ".env.example").write_text("KEY=value\n", encoding="utf-8")
+        self.environment.write_manifest()
+        self.environment.git("add", "--all")
+        self.environment.git("commit", "--quiet", "-m", "template files with LF")
+        (self.environment.root / "tests" / "test_sample.py").write_bytes(
+            b"line one\r\nline two\r\n"
+        )
+        (self.environment.root / ".env.example").write_bytes(b"KEY=value\r\n")
+        bootstrapper, _ = self.run_cleanup(is_template="false")
+        self.assertEqual([], self.environment.remaining())
+        self.assertEqual(
+            ["removed template-only files: tests/, .env.example"], bootstrapper.actions
+        )
+        self.assertEqual([], bootstrapper.warnings)
+        self.assertTrue(bootstrapper.done.get("template_cleanup"))
 
     def test_deletion_failure_warns_and_does_not_mark_done(self) -> None:
         with mock.patch.object(
@@ -438,7 +487,16 @@ class TemplateCleanupTest(unittest.TestCase):
 
 
 class TemplateManifestSyncTest(unittest.TestCase):
+    def skip_reason(self) -> str | None:
+        bootstrapper = bootstrap_repo.Bootstrapper(auto=True, dry_run=True)
+        if bootstrapper.template_repository_status() != "true":
+            return "template manifest sync check only runs in the template repository"
+        return None
+
     def test_checked_in_manifest_matches_template_files(self) -> None:
+        reason = self.skip_reason()
+        if reason is not None:
+            self.skipTest(reason)
         bootstrapper = bootstrap_repo.Bootstrapper(auto=True, dry_run=True)
         expected = bootstrapper.collect_template_manifest()
         path = ROOT / bootstrap_repo.TEMPLATE_MANIFEST_RELATIVE

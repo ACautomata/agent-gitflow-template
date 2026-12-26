@@ -37,7 +37,7 @@
    - 若新仓库为**私有**且个人账号是 **GitHub Free**，GitHub 不会启用私有仓库的 rulesets（需 GitHub Pro 或把仓库设为公开）。
 3. 在仓库目录启动 Claude Code 并接受工作区信任提示：
    - 首次 `SessionStart` 会自动通过 `make bootstrap-auto` 运行仓库自举（`.github/bootstrap_repo.py --auto`），完成本地 hooks、`develop` 分支、关闭“合并后自动删分支”（交给 issue 生命周期）、triage 标签、rulesets、`ANTHROPIC_API_KEY` secret、auto mode soft deny 同步，以及 `mattpocock-skills`、`pstack` 插件安装。
-   - 由模板创建的新仓库还会在首次自举时删除与仓库内模板清单（`.github/template_manifest.json`，记录模板专用文件的路径与 SHA-256）完全一致且无额外文件的模板专用 `tests/` 与 `.env.example`（用户改动或新增文件、浅克隆（shallow）或提交内容与清单不一致时保留并告警，模板仓库自身跳过）；清单由 `make template-manifest` 更新并由 `make test` 校验同步；无 `tests/` 时 `make test` 输出提示并跳过。
+   - 由模板创建的新仓库还会在首次自举时删除与仓库内模板清单（`.github/template_manifest.json`，记录模板专用文件的路径与 SHA-256）完全一致且无额外文件的模板专用 `tests/` 与 `.env.example`（用户改动或新增文件、浅克隆（shallow）或提交内容与清单不一致时保留并告警，模板仓库自身跳过）；清单由 `make template-manifest` 在模板仓库中重新生成（非模板仓库会拒绝并告警、清单保持不变），清单同步检查仅在模板仓库中运行；无 `tests/` 时 `make test` 输出提示并跳过。
    - 若插件是在本次会话中途安装的，执行 `/reload-plugins` 或重开会话即可加载 `/mattpocock-skills:*` 与 `/pstack:*`。
    - 不启动 Claude Code 时，也可直接运行 `make bootstrap`。
 

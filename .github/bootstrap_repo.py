@@ -286,9 +286,10 @@ class Bootstrapper:
 
     def file_digest(self, path: Path) -> str | None:
         try:
-            return hashlib.sha256(path.read_bytes()).hexdigest()
+            content = path.read_bytes()
         except OSError:
             return None
+        return hashlib.sha256(content.replace(b"\r\n", b"\n")).hexdigest()
 
     def collect_template_manifest(self) -> dict[str, str]:
         manifest: dict[str, str] = {}
@@ -314,7 +315,17 @@ class Bootstrapper:
                     manifest[rel] = digest
         return dict(sorted(manifest.items()))
 
+    def template_repository_status(self) -> str:
+        result = self.gh("repo", "view", "--json", "isTemplate", "--jq", ".isTemplate")
+        return result.stdout.strip().lower() if result.returncode == 0 else ""
+
     def write_template_manifest(self) -> int:
+        if self.template_repository_status() != "true":
+            self.warnings.append(
+                "refusing to regenerate the template manifest: this repository is not confirmed "
+                "as a template repository (`isTemplate` is not true); template manifest left unchanged"
+            )
+            return self.report()
         manifest = self.collect_template_manifest()
         path = ROOT / TEMPLATE_MANIFEST_RELATIVE
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -379,7 +390,8 @@ class Bootstrapper:
             return False
         for relative, digest in manifest.items():
             blob = self.run_bytes(["git", "cat-file", "blob", f"HEAD:{relative}"])
-            if blob.returncode != 0 or hashlib.sha256(blob.stdout).hexdigest() != digest:
+            normalized = blob.stdout.replace(b"\r\n", b"\n")
+            if blob.returncode != 0 or hashlib.sha256(normalized).hexdigest() != digest:
                 self.warnings.append(
                     "could not verify template-only files: committed template-only files do not "
                     "match the checked-in template manifest; skipping template-only file cleanup"
@@ -421,8 +433,7 @@ class Bootstrapper:
     def step_template_cleanup(self) -> None:
         if self.done.get("template") or self.done.get("template_cleanup"):
             return
-        result = self.gh("repo", "view", "--json", "isTemplate", "--jq", ".isTemplate")
-        is_template = result.stdout.strip().lower() if result.returncode == 0 else ""
+        is_template = self.template_repository_status()
         if is_template not in ("true", "false"):
             self.warnings.append(
                 "could not determine whether this is a template repository; "
